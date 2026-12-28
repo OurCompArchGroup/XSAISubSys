@@ -1,0 +1,3 @@
+[submodule "dependencies/CUTE"]
+	path = dependencies/CUTE
+	url = https://github.com/OpenXiangShan/CUTE.git

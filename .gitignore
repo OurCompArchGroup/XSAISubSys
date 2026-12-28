@@ -1,0 +1,10 @@
+out/
+target/
+project/target
+build/
+.idea/
+.bsp/
+.metals/
+.bloop/
+*.swp
+*~
