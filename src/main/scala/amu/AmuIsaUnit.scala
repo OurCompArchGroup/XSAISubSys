@@ -22,8 +22,29 @@ import chisel3.util._
 import difftest.{DiffMatrixCSRState, DiffMcfgState, DiffMsyncEvent, DifftestModule}
 import xsai.du._
 
-/** Committed physical-address micro-command from AmuFrontend to a matrix backend / GoldenModel. */
-class MatrixCommand(paBits: Int, debug: Boolean) extends Bundle {
+/** Configuration for AmuIsaUnit (AMU architectural state, CSRs, legality checks & DiffTest). */
+case class AmuParams(
+  protocol:       DuProtocolParams,
+  numSyncRegs:    Int,
+  tlenb:          Int,
+  trlenb:         Int,
+  alenb:          Int,
+  isaCaps:        AmuCapabilities,
+  enableDifftest: Boolean,
+  csrWriteDirty:  Boolean = false,
+  mcfgDelay:      Int = 0,
+  msyncDelay:     Int = 1,
+) {
+  require(numSyncRegs >= 1 && numSyncRegs <= 32)
+
+  require(protocol.opBits == AmuOp.width)
+  require(!enableDifftest || protocol.trackPc)
+  require(trlenb > 0 && tlenb >= trlenb && tlenb % trlenb == 0)
+  require(alenb > 0 && alenb % (tlenb / trlenb) == 0)
+}
+
+/** AMU payload captured before commit. The DU adds the retirement PC separately. */
+class AmuCommand(paBits: Int) extends Bundle {
   val op       = UInt(AmuOp.width.W)
   val basePA   = UInt(paBits.W)
   val stride   = UInt(64.W)
@@ -38,79 +59,24 @@ class MatrixCommand(paBits: Int, debug: Boolean) extends Bundle {
   val mcfgS2   = UInt(8.W)
   val mcsr     = UInt(12.W)
   val syncIdx  = UInt(5.W)
-  val debug_pc = Option.when(debug)(UInt(64.W))
-
-  def assignPayloadFrom(other: MatrixCommand): Unit = {
-    op      := other.op
-    basePA  := other.basePA
-    stride  := other.stride
-    md      := other.md
-    ms1     := other.ms1
-    ms2     := other.ms2
-    mtileM  := other.mtileM
-    mtileN  := other.mtileN
-    mtileK  := other.mtileK
-    mcfg    := other.mcfg
-    mcfgS1  := other.mcfgS1
-    mcfgS2  := other.mcfgS2
-    mcsr    := other.mcsr
-    syncIdx := other.syncIdx
-  }
-}
-
-/** Narrow matrix command/feedback link between AmuFrontend and a matrix backend engine. */
-class MatrixLinkIO(paBits: Int, debug: Boolean) extends AccelLinkIO(new MatrixCommand(paBits, debug))
-
-/** Backend-agnostic AMU ISA capability descriptor consumed by AmuFrontend. */
-case class MatrixIsaCaps(
-  enableScalingFactor: Boolean  = false,
-  supportedScaleTypes: Set[Int] = Set.empty,
-)
-
-/** Configuration for AmuFrontend (AMU architectural state, CSRs, legality checks & DiffTest). */
-case class AmuParams(
-  queue:         QueueParams,
-  numSyncRegs:   Int,
-  tlenb:         Int,
-  trlenb:        Int,
-  alenb:         Int,
-  csrWriteDirty: Boolean       = false,
-  mcfgDelay:     Int           = 0,
-  msyncDelay:    Int           = 1,
-  isaCaps:       MatrixIsaCaps = MatrixIsaCaps(),
-) {
-  require(numSyncRegs >= 1 && numSyncRegs <= 32)
-
-  def toDuParams(bare: Boolean = false): DuParams = DuParams(
-    queue       = queue,
-    numSyncRegs = numSyncRegs,
-    bare        = bare,
-  )
 }
 
 /**
- * Top-level AMU Matrix Extension frontend attached to a core-side DecoupledUnit via `DuAccelPortIO`.
+ * AMU ISA unit attached to a core-side DecoupledUnit via `DuExtensionIO`.
  *
  * Owns AMU architectural state (mcfg, mcsr, mtile{M,N,K}), matrix CSR mirroring,
- * AMU type/shape legality checks, MatrixCommand packing, and AMU DiffTest probes.
- * Drives a backend matrix engine (e.g. CuteAdapter) through `io.cmd` / `io.feedback`.
+ * AMU type/shape legality checks, AmuCommand packing, and AMU DiffTest probes.
  */
-class AmuFrontend(val amuParams: AmuParams) extends Module {
-  private val q    = amuParams.queue
+class AmuIsaUnit(val amuParams: AmuParams) extends Module {
+  private val q = amuParams.protocol
   private val XLEN = 64
 
   val io = IO(new Bundle {
-    val du       = Flipped(new DuAccelPortIO(new MatrixCommand(q.paBits, false), q))
-    val cmd      = Decoupled(new MatrixCommand(q.paBits, q.trackPc))
-    val feedback = Flipped(new AccelFeedbackIO)
+    val execution = Flipped(new DuExecutionIO(new AmuCommand(q.paBits), q))
+    val csr       = new ExtCsrIO
+    val trace     = Flipped(new DuTraceIO(q))
+    val hartId    = Input(UInt(8.W))
   })
-
-  // Forward committed command queue & backend completion feedback.
-  io.cmd.valid := io.du.deq.valid
-  io.cmd.bits.assignPayloadFrom(io.du.deq.bits.cmd)
-  io.cmd.bits.debug_pc.foreach(_ := io.du.deq.bits.pc.getOrElse(0.U))
-  io.du.deq.ready := io.cmd.ready
-  io.du.feedback  <> io.feedback
 
   // ===========================================================================
   // AMU Architectural State Registers
@@ -132,65 +98,23 @@ class AmuFrontend(val amuParams: AmuParams) extends Module {
       .map(code => tc === code.U)
       .foldLeft(false.B)(_ || _)
 
-  private def trlenElems(tc: UInt): UInt = MuxLookup(tc, 0.U(16.W))(Seq(
-    0.U  -> (amuParams.trlenb * 2).U,
-    1.U  -> (amuParams.trlenb * 2).U,
-    2.U  -> amuParams.trlenb.U,
-    3.U  -> amuParams.trlenb.U,
-    4.U  -> (amuParams.trlenb / 4).U,
-    5.U  -> (amuParams.trlenb * 2).U,
-    6.U  -> (amuParams.trlenb * 2).U,
-    7.U  -> amuParams.trlenb.U,
-    8.U  -> amuParams.trlenb.U,
-    9.U  -> (amuParams.trlenb / 2).U,
-    10.U -> (amuParams.trlenb / 2).U,
-    11.U -> (amuParams.trlenb / 4).U,
-    12.U -> (amuParams.trlenb / 4).U,
-    13.U -> (amuParams.trlenb * 2).U,
-    14.U -> amuParams.trlenb.U,
-    15.U -> amuParams.trlenb.U,
-  ))
+  private def rowElements(bytes: Int, tc: UInt): UInt =
+    MuxLookup(tc, 0.U(16.W))(AmuElementType.widthBits.zipWithIndex.map {
+      case (bits, code) => code.U -> (bytes * 8 / bits).U
+    })
 
-  private def arlenElems(tc: UInt): UInt = MuxLookup(tc, 0.U(16.W))(Seq(
-    0.U  -> (arlenb * 2).U,
-    1.U  -> (arlenb * 2).U,
-    2.U  -> arlenb.U,
-    3.U  -> arlenb.U,
-    4.U  -> (arlenb / 4).U,
-    5.U  -> (arlenb * 2).U,
-    6.U  -> (arlenb * 2).U,
-    7.U  -> arlenb.U,
-    8.U  -> arlenb.U,
-    9.U  -> (arlenb / 2).U,
-    10.U -> (arlenb / 2).U,
-    11.U -> (arlenb / 4).U,
-    12.U -> (arlenb / 4).U,
-    13.U -> (arlenb * 2).U,
-    14.U -> arlenb.U,
-    15.U -> arlenb.U,
-  ))
+  private def trlenElems(tc: UInt): UInt = rowElements(amuParams.trlenb, tc)
+  private def arlenElems(tc: UInt): UInt = rowElements(arlenb, tc)
 
-  private def isSupportedMmaTriple(tcS1: UInt, tcS2: UInt, tcD: UInt): Bool = {
-    val sameScaled = supportsScaleType(tcS1) && tcS1 === tcS2 && tcD === 12.U
-    val isInt8S1   = tcS1 === 2.U || tcS1 === 3.U
-    val isInt8S2   = tcS2 === 2.U || tcS2 === 3.U
-    val isInt4S1   = tcS1 === 0.U || tcS1 === 1.U
-    val isInt4S2   = tcS2 === 0.U || tcS2 === 1.U
-    val sameFp8    = (tcS1 === 7.U && tcS2 === 7.U) || (tcS1 === 8.U && tcS2 === 8.U)
-    (isInt8S1 && isInt8S2 && tcD === 4.U) ||
-    (isInt4S1 && isInt4S2 && tcD === 4.U) ||
-    (sameFp8 && (tcD === 9.U || tcD === 10.U || tcD === 12.U)) ||
-    (tcS1 === 9.U && tcS2 === 9.U && (tcD === 9.U || tcD === 12.U)) ||
-    (tcS1 === 10.U && tcS2 === 10.U && tcD === 12.U) ||
-    (tcS1 === 11.U && tcS2 === 11.U && tcD === 12.U) ||
-    (tcS1 === 12.U && tcS2 === 12.U && tcD === 12.U) ||
-    sameScaled
-  }
+  private def isSupportedMmaTriple(a: UInt, b: UInt, d: UInt): Bool =
+    amuParams.isaCaps.mmaTypes.toSeq.sortBy(t => (t.src1, t.src2, t.dest))
+      .map(t => a === t.src1.U && b === t.src2.U && d === t.dest.U)
+      .foldLeft(false.B)(_ || _)
 
   // ===========================================================================
   // Matrix CSR Mirroring (0x802, 0x806..0x80a, 0xcc1..0xcc7)
   // ===========================================================================
-  private val extCsr  = io.du.extCsr
+  private val extCsr  = io.csr
   private val csrAddr = extCsr.addr
   extCsr.hit := AmuCSRs.isMatrixCsr(csrAddr)
 
@@ -228,19 +152,19 @@ class AmuFrontend(val amuParams: AmuParams) extends Module {
   // ===========================================================================
   // AMU Instruction Decode, Legality Checks & Dispatch -> DecoupledUnit
   // ===========================================================================
-  private val activeReq = io.du.activeReq
-  private val activeOp  = activeReq.fuOpType
-  private val fields    = activeReq.raw25.asTypeOf(new AmuRawInstFields)
+  private val currentReq = io.execution.currentReq
+  private val activeOp  = currentReq.fuOpType
+  private val fields    = currentReq.raw25.asTypeOf(new AmuRawInstFields)
 
   // Highest-priority MS permission check
   private val permIllegal = extCsr.mstatusMsOff
   private val permVirtual = !extCsr.mstatusMsOff && extCsr.virtMode && extCsr.vsstatusMsOff
   private val permFault   = permIllegal || permVirtual
 
-  private val cmdPayload = Wire(new MatrixCommand(q.paBits, false))
+  private val cmdPayload = Wire(new AmuCommand(q.paBits))
   cmdPayload.op      := activeOp
-  cmdPayload.basePA  := io.du.resolvedPA
-  cmdPayload.stride  := activeReq.rs2Data
+  cmdPayload.basePA  := io.execution.resolvedPA
+  cmdPayload.stride  := currentReq.rs2Data
   cmdPayload.md      := fields.md
   cmdPayload.ms1     := fields.ms1
   cmdPayload.ms2     := fields.ms2
@@ -253,43 +177,43 @@ class AmuFrontend(val amuParams: AmuParams) extends Module {
   cmdPayload.mcsr    := mcsrReg
   cmdPayload.syncIdx := fields.syncIdx
 
-  private val dispatch = WireInit(0.U.asTypeOf(new DuDispatch(new MatrixCommand(q.paBits, false))))
-  dispatch.action        := DuActionKind.complete.U
-  dispatch.cmd           := cmdPayload
-  dispatch.setDirty      := AmuOp.setsMsDirty(activeOp)
-  dispatch.vaddr         := activeReq.rs1Data
-  dispatch.isStore       := AmuOp.isMatrixStore(activeOp)
-  dispatch.syncIdx       := fields.syncIdx
-  dispatch.acquireTarget := activeReq.rs1Data
+  private val plan = WireInit(0.U.asTypeOf(new DuExecPlan(new AmuCommand(q.paBits))))
+  plan.action        := DuExecAction.complete.U
+  plan.cmd           := cmdPayload
+  plan.setDirty      := AmuOp.setsMsDirty(activeOp)
+  plan.vaddr         := currentReq.rs1Data
+  plan.isStore       := AmuOp.isMatrixStore(activeOp)
+  plan.syncIdx       := fields.syncIdx
+  plan.acquireTarget := currentReq.rs1Data
 
   when(permFault && activeOp =/= AmuOp.minit.U) {
-    dispatch.action       := DuActionKind.complete.U
-    dispatch.illegalInstr := permIllegal
-    dispatch.virtualInstr := permVirtual
+    plan.action       := DuExecAction.complete.U
+    plan.illegalInstr := permIllegal
+    plan.virtualInstr := permVirtual
   }.elsewhen(activeOp === AmuOp.msetcfg.U) {
-    val illegal = fields.md(4, 3).orR || !isSupportedMcfg(activeReq.rs1Data)
-    dispatch.action        := DuActionKind.complete.U
-    dispatch.illegalInstr  := illegal
-    dispatch.setStateValid := !illegal
-    dispatch.setStateBits  := 3.U
-    when(io.du.activeFire && !illegal) {
-      mcfgTable(fields.mcfgWriteIdx) := activeReq.rs1Data
+    val illegal = fields.md(4, 3).orR || !isSupportedMcfg(currentReq.rs1Data)
+    plan.action        := DuExecAction.complete.U
+    plan.illegalInstr  := illegal
+    plan.setStateValid := !illegal
+    plan.setStateBits  := 3.U
+    when(io.execution.issueFire && !illegal) {
+      mcfgTable(fields.mcfgWriteIdx) := currentReq.rs1Data
     }
   }.elsewhen(activeOp === AmuOp.mgetcfg.U) {
     val illegal = fields.ms1(4, 3).orR
-    dispatch.action       := DuActionKind.complete.U
-    dispatch.illegalInstr := illegal
-    dispatch.rdData       := Mux(illegal, 0.U, mcfgTable(fields.mcfgReadIdx))
+    plan.action       := DuExecAction.complete.U
+    plan.illegalInstr := illegal
+    plan.rdData       := Mux(illegal, 0.U, mcfgTable(fields.mcfgReadIdx))
   }.elsewhen(activeOp === AmuOp.minit.U) {
-    dispatch.action        := DuActionKind.complete.U
-    dispatch.setStateValid := true.B
-    dispatch.setStateBits  := 1.U
+    plan.action        := DuExecAction.complete.U
+    plan.setStateValid := true.B
+    plan.setStateBits  := 1.U
   }.elsewhen(AmuOp.isSetTile(activeOp)) {
-    val rawDim = Mux(AmuOp.isSetTileImm(activeOp), Cat(0.U((XLEN - 10).W), fields.tileImm10), activeReq.rs1Data)
-    dispatch.action        := DuActionKind.complete.U
-    dispatch.setStateValid := true.B
-    dispatch.setStateBits  := 3.U
-    when(io.du.activeFire) {
+    val rawDim = Mux(AmuOp.isSetTileImm(activeOp), Cat(0.U((XLEN - 10).W), fields.tileImm10), currentReq.rs1Data)
+    plan.action        := DuExecAction.complete.U
+    plan.setStateValid := true.B
+    plan.setStateBits  := 3.U
+    when(io.execution.issueFire) {
       when(activeOp === AmuOp.msettilem.U || activeOp === AmuOp.msettilemi.U) {
         mtileMReg := rawDim
       }.elsewhen(activeOp === AmuOp.msettilen.U || activeOp === AmuOp.msettileni.U) {
@@ -299,9 +223,9 @@ class AmuFrontend(val amuParams: AmuParams) extends Module {
       }
     }
   }.elsewhen(activeOp === AmuOp.msyncregreset.U) {
-    dispatch.action        := DuActionKind.resetSync.U
-    dispatch.setStateValid := true.B
-    dispatch.setStateBits  := 3.U
+    plan.action        := DuExecAction.resetSync.U
+    plan.setStateValid := true.B
+    plan.setStateBits  := 3.U
   }.elsewhen(AmuOp.isMatrixMem(activeOp)) {
     val isScale      = AmuOp.isScaleMem(activeOp)
     val isWhole      = AmuOp.isWholeReg(activeOp, fields.ms2)
@@ -326,13 +250,13 @@ class AmuFrontend(val amuParams: AmuParams) extends Module {
     val emptyScale = isScale && !isWhole &&
       (Mux(isMatA, mtileMReg === 0.U, mtileNReg === 0.U) || mtileKReg === 0.U)
     when(illegalMem) {
-      dispatch.action       := DuActionKind.complete.U
-      dispatch.illegalInstr := true.B
+      plan.action       := DuExecAction.complete.U
+      plan.illegalInstr := true.B
     }.elsewhen(emptyScale) {
       // Preserve command ordering and load dirty tracking without translating an unused address.
-      dispatch.action := DuActionKind.enqueue.U
+      plan.action := DuExecAction.enqueue.U
     }.otherwise {
-      dispatch.action := DuActionKind.translateAndEnqueue.U
+      plan.action := DuExecAction.translateAndEnqueue.U
     }
   }.elsewhen(activeOp === AmuOp.mmacc.U || activeOp === AmuOp.mzero.U || activeOp === AmuOp.mrelease.U) {
     val cfgS1 = mcfgTable(fields.ms1(2, 0))
@@ -349,31 +273,31 @@ class AmuFrontend(val amuParams: AmuParams) extends Module {
     val illegalMzero    = (activeOp === AmuOp.mzero.U) && fields.md(4, 3).orR
     val illegalMrelease = (activeOp === AmuOp.mrelease.U) && (fields.syncIdx >= amuParams.numSyncRegs.U)
     when(illegalMmacc || illegalMzero || illegalMrelease) {
-      dispatch.action       := DuActionKind.complete.U
-      dispatch.illegalInstr := true.B
+      plan.action       := DuExecAction.complete.U
+      plan.illegalInstr := true.B
     }.otherwise {
-      dispatch.action := DuActionKind.enqueue.U
+      plan.action := DuExecAction.enqueue.U
     }
   }.elsewhen(activeOp === AmuOp.macquire.U) {
-    dispatch.action := DuActionKind.acquire.U
+    plan.action := DuExecAction.acquire.U
   }.elsewhen(activeOp === AmuOp.mfence.U) {
-    dispatch.action := DuActionKind.fence.U
+    plan.action := DuExecAction.fence.U
   }.otherwise {
-    dispatch.action       := DuActionKind.complete.U
-    dispatch.illegalInstr := true.B
+    plan.action       := DuExecAction.complete.U
+    plan.illegalInstr := true.B
   }
 
-  io.du.dispatch := dispatch
+  io.execution.plan := plan
 
   // ===========================================================================
   // AMU Difftest Probes: DiffMatrixCSRState, DiffMcfgState, DiffMsyncEvent
   // ===========================================================================
-  if (q.debug) {
+  if (amuParams.enableDifftest) {
     DifftestModule.addCppMacro("CONFIG_DIFF_AMU_ARLEN", BigInt(arlenb * 8))
     DifftestModule.addCppMacro("CONFIG_DIFF_AMU_TRLEN", BigInt(amuParams.trlenb * 8))
 
     val diffMatrixCSR = DifftestModule(new DiffMatrixCSRState)
-    diffMatrixCSR.coreid  := io.du.hartId
+    diffMatrixCSR.coreid  := io.hartId
     diffMatrixCSR.mcsr    := Cat(0.U((XLEN - 12).W), mcsrReg)
     diffMatrixCSR.mxrm    := Cat(0.U((XLEN - 2).W), mcsrReg(1, 0))
     diffMatrixCSR.msat    := Cat(0.U((XLEN - 1).W), mcsrReg(2))
@@ -389,37 +313,37 @@ class AmuFrontend(val amuParams: AmuParams) extends Module {
     diffMatrixCSR.msync   := amuParams.numSyncRegs.U(XLEN.W)
 
     val diffMcfg = DifftestModule(new DiffMcfgState, delay = amuParams.mcfgDelay)
-    diffMcfg.coreid := io.du.hartId
+    diffMcfg.coreid := io.hartId
     diffMcfg.value  := mcfgTable
 
     // A synchronous operation may retire immediately or wait for a later commit.
-    val respValid = io.du.resp.valid
-    val respBits  = io.du.resp.bits
+    val respValid = io.trace.resp.valid
+    val respBits  = io.trace.resp.bits
     val sync      = activeOp === AmuOp.msyncregreset.U || activeOp === AmuOp.macquire.U || activeOp === AmuOp.mfence.U
     val issued    = respValid && sync && !respBits.illegalInstr && !respBits.virtualInstr &&
-      !io.du.retire.flushed(activeReq.tag)
+      !io.trace.retire.flushed(currentReq.tag)
     val pending   = RegInit(false.B)
     val tag       = Reg(UInt(q.tagBits.W))
     val op        = Reg(UInt(2.W))
     val rd        = Reg(UInt(5.W))
     val syncOp    = Mux(activeOp === AmuOp.msyncregreset.U, 0.U, Mux(activeOp === AmuOp.macquire.U, 1.U, 2.U))
     val syncRd    = Mux(activeOp === AmuOp.mfence.U, 0.U, fields.syncIdx)
-    val immediate = q.retireOnIssue.B && issued
-    val hits      = io.du.retire.matches(Mux(immediate, activeReq.tag, tag))
+    val immediate = q.allowSameCycleCommit.B && issued
+    val hits      = io.trace.retire.matches(Mux(immediate, currentReq.tag, tag))
     val committed = (pending || immediate) && hits.asUInt.orR
-    when(io.du.retire.flushed(tag) || committed) { pending := false.B }
+    when(io.trace.retire.flushed(tag) || committed) { pending := false.B }
     when(issued && !(immediate && committed)) {
       pending := true.B
-      tag     := activeReq.tag
+      tag     := currentReq.tag
       op      := syncOp
       rd      := syncRd
     }
     val diffMsync = DifftestModule(new DiffMsyncEvent, delay = amuParams.msyncDelay)
     diffMsync.valid   := committed
-    diffMsync.coreid  := io.du.hartId
+    diffMsync.coreid  := io.hartId
     diffMsync.index   := 0.U
     diffMsync.op      := Mux(immediate, syncOp, op)
     diffMsync.msyncRd := Mux(immediate, syncRd, rd)
-    diffMsync.pc      := Mux1H(hits, io.du.retire.pc)
+    diffMsync.pc      := Mux1H(hits, io.trace.retire.pc)
   }
 }

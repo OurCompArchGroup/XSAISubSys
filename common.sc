@@ -14,7 +14,7 @@ trait XsaiDuCoreModule extends SbtModule {
   }
 }
 
-/** Layer 2: AMU matrix ISA & frontend (`xsai.amu`) built on top of `XsaiDuCoreModule`.
+/** Layer 2: AMU ISA definitions and AmuIsaUnit (`xsai.amu`) built on top of `XsaiDuCoreModule`.
   * Zero dependency on CUTE, L2, or any CPU core.
   */
 trait XsaiAmuModule extends SbtModule {
@@ -32,7 +32,7 @@ trait XsaiAmuModule extends SbtModule {
   }
 }
 
-/** Layer 3: CUTE matrix engine + CuteAdapter + top assembly (`xsai.backend.cute`, `xsai.top`, `cute`) built on top of `XsaiAmuModule`. */
+/** Layer 3: CUTE matrix engine + CuteBackend + top assembly (`xsai.backend.cute`, `xsai.top`, `cute`) built on top of `XsaiAmuModule`. */
 trait XsaiCuteModule extends SbtModule {
   def amuModule: ScalaModule
   def rocketModule: ScalaModule
@@ -56,21 +56,9 @@ trait XsaiCuteModule extends SbtModule {
 
   override def sources = T.sources {
     val srcRoot = millSourcePath / "src" / "main" / "scala"
-    val cuteBackend = srcRoot / "cute"
+    val cuteBackend = srcRoot / "backend" / "cute"
     val top = srcRoot / "top"
-    val cute = cuteSubmodulePath / "src" / "main" / "scala"
-    val fpeRoot = cuteSubmodulePath / "cute-fpe" / "fpe" / "src" / "main" / "scala" / "top"
-    val fpeFiles = Seq(
-      "CuteFpeConfig.scala",
-      "CuteFpeParameters.scala",
-      "CmpTree.scala",
-      "FReducePE.scala",
-      "FReduceTypes.scala",
-      "FVecDecoder.scala",
-      "MACPipes.scala",
-      "PipeBundles.scala",
-    ).map(fpeRoot / _)
-    (Seq(cuteBackend, top, cute) ++ fpeFiles).map(PathRef(_))
+    Seq(PathRef(cuteBackend), PathRef(top)) ++ cuteSources(cuteSubmodulePath)
   }
 }
 
@@ -95,18 +83,22 @@ trait XSAISubSysModule extends SbtModule {
   )
 
   override def sources = T.sources {
-    val cute = cuteSubmodulePath / "src" / "main" / "scala"
-    val fpeRoot = cuteSubmodulePath / "cute-fpe" / "fpe" / "src" / "main" / "scala" / "top"
-    val fpeFiles = Seq(
-      "CuteFpeConfig.scala",
-      "CuteFpeParameters.scala",
-      "CmpTree.scala",
-      "FReducePE.scala",
-      "FReduceTypes.scala",
-      "FVecDecoder.scala",
-      "MACPipes.scala",
-      "PipeBundles.scala",
-    ).map(fpeRoot / _)
-    super.sources() ++ (fpeFiles :+ cute).map(PathRef(_))
+    super.sources() ++ cuteSources(cuteSubmodulePath)
   }
+}
+
+def cuteSources(cuteSubmodulePath: os.Path): Seq[PathRef] = {
+  val cute = cuteSubmodulePath / "src" / "main" / "scala"
+  val fpeRoot = cuteSubmodulePath / "cute-fpe" / "fpe" / "src" / "main" / "scala" / "top"
+  val fpeFiles = Seq(
+    "CuteFpeConfig.scala",
+    "CuteFpeParameters.scala",
+    "CmpTree.scala",
+    "FReducePE.scala",
+    "FReduceTypes.scala",
+    "FVecDecoder.scala",
+    "MACPipes.scala",
+    "PipeBundles.scala",
+  ).map(fpeRoot / _)
+  (fpeFiles :+ cute).map(PathRef(_))
 }

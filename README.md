@@ -1,22 +1,58 @@
 # XSAISubSys
 
-`XSAISubSys` packages the core-independent XSAI accelerator subsystem into three strictly layered components so CPU cores (such as Rocket-Chip or XiangShan) instantiate only the generic `DecoupledUnit` inside the core/tile and attach the accelerator subsystem at the top level.
+The CPU tile contains a generic `DecoupledUnit` (DU). The system top attaches
+`CuteMatrixSubsystem`, which instantiates `AmuIsaUnit` and the
+CUTE backend. The CPU integration supplies instruction decode, retirement and
+address translation.
 
-## Three-Layer Architecture
+## Hardware connections
 
-1. **Layer 1 — Generic Decoupled Unit (`xsai.du`, `XsaiDuCoreModule`)**
-   - Pure Chisel with **zero dependency on AMU ISA, CUTE, DiffTest, L2, or any CPU core**.
-   - Provides `DecoupledUnit[T <: Data]`, `PreCommitQueue[T <: Data]`, `SingleAddrUTlb`, `TranslationIO`, `AccelFeedbackIO`, `DuAccelPortIO[T]`, `Retirement`, `ExecReq`, `ExecResp`, `ExtCsrIO`, and the 6-action dispatch protocol (`DuActionKind` / `DuDispatch[T]`: `complete`, `enqueue`, `translateAndEnqueue`, `resetSync`, `acquire`, `fence`).
-   - Lives inside the CPU core/tile behind a generic core plugin and exposes a single `DuAccelPortIO[T]` to the system top level.
+```text
+CPU tile                         CuteMatrixSubsystem
+  DecoupledUnit
+    execution (request / plan) <-> AmuIsaUnit
+    csr                        <->   architectural state
+    trace                       ->   DiffTest probes
+    backend.committedCmd        -> CuteBackend -> CUTEV2Top <-> Cute2TL <-> L2
+    backend.feedback            <-   release / backendBusy
+```
 
-2. **Layer 2 — AMU Matrix ISA & Frontend (`src/main/scala/amu`, `xsai.amu`, `XsaiAmuModule`)**
-   - Built on top of `XsaiDuCoreModule` + `difftest` with **zero dependency on CUTE**.
-   - Provides AMU opcode constants (`AmuOp`), matrix CSR addresses (`AmuCSRs`), instruction decode table (`AmuEncodings`), field views (`AmuRawInstFields`, `AmuImmView`), `AmuFrontend` (attached to `DecoupledUnit` via `DuAccelPortIO`, owns AMU architectural registers, CSR mirroring, type/shape legality validation, `MatrixCommand` packing, and AMU DiffTest probes), `MatrixCommand`, `MatrixLinkIO`, `MatrixIsaCaps`, and `AmuParams`.
+`AmuIsaUnit` constructs an `AmuCommand` and returns a `DuExecPlan`. The DU
+performs any required translation and queues the payload. `CommitOrderedQueue`
+reserves output capacity at enqueue, discards redirected speculative entries
+and attaches the optional retirement PC to each `CommittedCommand`. The backend
+consumes this stream directly. An execution response alone does not authorize
+backend issue.
 
-3. **Layer 3 — CUTE Backend & Top-Level Assembly (`src/main/scala/cute`, `src/main/scala/top`, `XsaiCuteModule`)**
-   - `cute/CuteAdapter.scala` (`xsai.backend.cute`): internal CUTE backend adapter translating `MatrixCommand` / `AccelFeedbackIO` to `cute.CUTEV2Top` and `cute.Cute2TL`, exposing TileLink master nodes and `matrixDataIn` ports, and attaching CUTE DiffTest probes (`DiffAmuCtrlEvent`, `DiffMatrixStoreEvent`).
-   - `top/CuteMatrixSubSys.scala` (`xsai.top`): public top-level assembly combining `CuteSubSysParams` (including `isaCapsFromCute` and parameter builders), `CuteMatrixSubSys` (`AmuFrontend` + `CuteAdapter` + `CUTEV2Top` wired directly to `DecoupledUnit.io.accel` and L2), and `CuteMatrixSubSys.connectMatrixData`.
-   - `dependencies/CUTE`: the `OpenXiangShan/CUTE` matrix engine (including `cute-fpe`) pinned as a Git submodule.
+| Instruction | DU action | Effect |
+| --- | --- | --- |
+| Configuration, initialization, exceptions | `complete` | Local result or immediate state update |
+| Matrix memory | `translateAndEnqueue` | Translate the base address, then enqueue |
+| Empty scale transfer | `enqueue` | Preserve ordering without translation |
+| MMA, zero, release | `enqueue` | Execute after commit, release increments the DU counter |
+| Sync reset | `resetSync` | Clear the DU counter |
+| Acquire | `acquire` | Wait for the target counter value |
+| Fence | `fence` | Wait for CPU stores, both queue stages and the backend to drain |
+
+The host must issue immediate state changes non-speculatively and keep relevant
+configuration stable during execution stalls. `allowSameCycleCommit` selects
+the single-issue path with one speculative slot and a same-cycle commit bypass.
+The commit tag must still match. The host MMU owns TLB entries and permissions.
+`AddressTranslationController` retries one request until completion or abort.
+
+## Build dependencies and source layout
+
+| Mill trait | Scala sources | Responsibilities |
+| --- | --- | --- |
+| `XsaiDuCoreModule` | `du/` | DU protocol, execution, commit ordering and translation control |
+| `XsaiAmuModule` | `amu/` | ISA definitions, command and capability types, `AmuIsaUnit` and DiffTest |
+| `XsaiCuteModule` | `backend/cute/`, `top/`, CUTE | Profile mapping, native encoding, backend, L2 and top-level wiring |
+
+Use one `CuteMatrixSubsystemParams` to build the tile's `DuParams` and the
+system's `CuteParamsKey`. Pass that same `DuParams` to the subsystem.
+The selected CUTE profile determines register capacity and supported MMA
+triples. `Tensor_K` is in bytes. Unsupported triples raise an illegal instruction
+before enqueue.
 
 ## Submodule Initialization
 

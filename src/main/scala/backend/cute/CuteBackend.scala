@@ -25,16 +25,39 @@ import freechips.rocketchip.tilelink.{TLIdentityNode, TLMessages, TLNode, TLWidt
 import org.chipsalliance.cde.config.Parameters
 import org.chipsalliance.diplomacy.lazymodule._
 import xscache.coupledL2.AmeIndexKey
-import xsai.amu.{AmuOp, MatrixCommand}
-import xsai.du.AccelFeedbackIO
+import xsai.amu.{AmuCapabilities, AmuCommand, AmuElementType, AmuMmaType, AmuOp}
+import xsai.du.DuBackendIO
 
-/**
- * Core-agnostic adapter wrapping CUTEV2Top and Cute2TL behind the narrow
- * MatrixCommand / AccelFeedbackIO interface produced by AmuFrontend.
- */
-class CuteAdapter(
+/** Translate concrete CUTE operations into the AMU triples this backend can execute. */
+object CuteCapabilityMap {
+  import cute.FpeOp
+  import FpeOp._
+
+  private val scaled = Map(
+    5 -> Nvfp4F32, 6 -> Mxfp4F32, 13 -> Mxint4F32, 14 -> Mxfp8e5m2F32, 15 -> Mxfp8e4m3F32,
+  )
+  private val triples = Map(
+    AmuMmaType(0, 0, 4) -> I4I4I32, AmuMmaType(0, 1, 4) -> I4U4I32,
+    AmuMmaType(1, 0, 4) -> U4I4I32, AmuMmaType(1, 1, 4) -> U4U4I32,
+    AmuMmaType(2, 2, 4) -> I8I8I32, AmuMmaType(2, 3, 4) -> I8U8I32,
+    AmuMmaType(3, 2, 4) -> U8I8I32, AmuMmaType(3, 3, 4) -> U8U8I32,
+    AmuMmaType(7, 7, 12) -> Fp8e5m2F32, AmuMmaType(8, 8, 12) -> Fp8e4m3F32,
+    AmuMmaType(9, 9, 12) -> F16F16F32, AmuMmaType(10, 10, 12) -> BF16BF16F32,
+    AmuMmaType(11, 11, 12) -> TF32TF32F32,
+  ) ++ scaled.map { case (tc, op) => AmuMmaType(tc, tc, 12) -> op }
+
+  def apply(isa: cute.MatrixIsaParams): AmuCapabilities = {
+    val enabled = isa.fpeConfig.enabledOps
+    AmuCapabilities(triples.filter(x => enabled(x._2)).keySet, scaled.filter(x => enabled(x._2)).keySet)
+  }
+
+  def isScaled(tc: UInt): Bool = scaled.keys.toSeq.sorted.map(i => tc === i.U).reduce(_ || _)
+}
+
+/** CUTE engine, native command encoding, status, and TileLink bridge. */
+class CuteBackend(
   val paBits: Int = 48,
-  val cmdDebug: Boolean = true,
+  val includePc: Boolean = true,
   val enableDifftest: Boolean = true,
 )(implicit p: Parameters)
     extends LazyModule
@@ -49,16 +72,15 @@ class CuteAdapter(
   }
   val tlNodes: Seq[TLNode] = tlTapNodes
 
-  lazy val module = new CuteAdapterImp(this)
+  lazy val module = new CuteBackendImp(this)
 }
 
-class CuteAdapterImp(outer: CuteAdapter)
+class CuteBackendImp(outer: CuteBackend)
     extends LazyModuleImp(outer)
     with CUTEImplParameters {
 
   val io = IO(new Bundle {
-    val cmd          = Flipped(DecoupledIO(new MatrixCommand(outer.paBits, outer.cmdDebug)))
-    val feedback     = new AccelFeedbackIO
+    val link         = Flipped(new DuBackendIO(new AmuCommand(outer.paBits), outer.includePc))
     val matrixDataIn = Flipped(Vec(TrMatrixRegNBanks, Decoupled(new MatrixDataIO)))
     val hartId       = Input(UInt(8.W))
   })
@@ -69,36 +91,23 @@ class CuteAdapterImp(outer: CuteAdapter)
   outer.nativeBridge.module.io.matrix_data_in <> io.matrixDataIn
   private val tlBusy = !outer.nativeBridge.module.io.idle
 
-  // MTYPECODE_TAB0 maps each AMU type code to both CUTE encodings.
-  // Block-scaled sources (5, 6, 13, 14, 15) use AmuScaleType encodings.
-  private val formats = Seq(
-    // code   load/store width   MMA type
-     0.U -> (MSew.e4,  "b111".U),
-     1.U -> (MSew.e4,  "b011".U),
-     2.U -> (MSew.e8,  "b100".U),
-     3.U -> (MSew.e8,  "b000".U),
-     4.U -> (MSew.e32, "b010".U),
-     5.U -> (MSew.e4,  "b000".U), // NVFP4     -> AmuScaleType.Nvfp4
-     6.U -> (MSew.e4,  "b001".U), // MXFP4     -> AmuScaleType.Mxfp4
-     7.U -> (MSew.e8,  "b000".U),
-     8.U -> (MSew.e8,  "b100".U),
-     9.U -> (MSew.e16, "b001".U),
-    10.U -> (MSew.e16, "b101".U),
-    11.U -> (MSew.e32, "b110".U),
-    12.U -> (MSew.e32, "b010".U),
-    13.U -> (MSew.e4,  "b010".U), // MXINT4    -> AmuScaleType.Mxint4
-    14.U -> (MSew.e8,  "b011".U), // MXFP8E5M2 -> AmuScaleType.Mxfp8E5M2
-    15.U -> (MSew.e8,  "b100".U), // MXFP8E4M3 -> AmuScaleType.Mxfp8E4M3
-  )
-  private def elementWidth(tc: UInt): UInt =
-    MuxLookup(tc, MSew.e8)(formats.map { case (code, (width, _)) => code -> width })
+  private def elementWidth(tc: UInt): UInt = {
+    val widths = Map(4 -> MSew.e4, 8 -> MSew.e8, 16 -> MSew.e16, 32 -> MSew.e32)
+    MuxLookup(tc, MSew.e8)(AmuElementType.widthBits.zipWithIndex.map {
+      case (bits, code) => code.U -> widths(bits)
+    })
+  }
+
+  // Native CUTE source or destination encoding, indexed by AMU type code.
+  private val mmaEncodings = Vector(7, 3, 4, 0, 2, 0, 1, 0, 4, 1, 5, 6, 2, 2, 3, 4)
   private def mmaType(tc: UInt): UInt =
-    MuxLookup(tc, "b100".U)(formats.map { case (code, (_, encoding)) => code -> encoding })
+    MuxLookup(tc, 4.U(3.W))(mmaEncodings.zipWithIndex.map { case (bits, code) => code.U -> bits.U(3.W) })
 
   // ===========================================================================
-  // Command Translation: MatrixCommand -> cute.YGJKControl
+  // Command Translation: AmuCommand -> cute.YGJKControl
   // ===========================================================================
-  private val cmd    = io.cmd.bits
+  private val stream = io.link.committedCmd
+  private val cmd    = stream.bits.cmd
   private val op     = cmd.op
   private val isMma  = op === AmuOp.mmacc.U
   private val isMem  = AmuOp.isMatrixMem(op)
@@ -110,7 +119,7 @@ class CuteAdapterImp(outer: CuteAdapter)
   private val tcS2   = cmd.mcfgS2(3, 0)
   private val tcD    = cmd.mcfg(3, 0)
   private val isFp   = tcD >= 5.U
-  private val isBlockScaled = tcS1 === 5.U || tcS1 === 6.U || tcS1 === 13.U || tcS1 === 14.U || tcS1 === 15.U
+  private val isBlockScaled = CuteCapabilityMap.isScaled(tcS1)
   mmaPkg.blockScaled := isBlockScaled
   mmaPkg.rm     := Mux(isFp, cmd.mcsr(10, 8), Cat(0.U(1.W), cmd.mcsr(1, 0)))
   mmaPkg.md     := cmd.md(3, 0)
@@ -188,13 +197,14 @@ class CuteAdapterImp(outer: CuteAdapter)
   }
 
   private val sendToCute = isMma || isMem || isRel || isZero
-  private val debugPc = cmd.debug_pc.getOrElse(0.U)
+  private val debugPc = stream.bits.pc.getOrElse(0.U)
   cuteCmdBits.pc.foreach(_ := debugPc)
   cuteCmdBits.coreid.foreach(_ := io.hartId)
   cuteTop.io.ctrl2top.reset         := false.B
-  cuteTop.io.ctrl2top.amuCtrl.valid := io.cmd.valid && sendToCute
+  cuteTop.io.ctrl2top.amuCtrl.valid := stream.valid && sendToCute
   cuteTop.io.ctrl2top.amuCtrl.bits  := cuteCmdBits
-  io.cmd.ready                      := Mux(sendToCute, cuteTop.io.ctrl2top.amuCtrl.ready, true.B)
+  stream.ready := sendToCute && cuteTop.io.ctrl2top.amuCtrl.ready
+  when(stream.valid) { assert(sendToCute, "Unexpected committed AMU command") }
 
   // ===========================================================================
   // Completion & Busy Feedback
@@ -202,14 +212,16 @@ class CuteAdapterImp(outer: CuteAdapter)
   cuteTop.io.ctrl2top.mrelease.ready := true.B
   private val relFire = cuteTop.io.ctrl2top.mrelease.fire
   private val relVec  = cuteTop.io.ctrl2top.mrelease.bits.msyncRd.asUInt
-  io.feedback.releaseValid := relFire && relVec.orR
-  io.feedback.releaseIdx   := OHToUInt(relVec).pad(5)(4, 0)
+  io.link.feedback.releaseValid := relFire && relVec.orR
+  io.link.feedback.releaseIdx   := OHToUInt(relVec).pad(5)(4, 0)
 
-  private val recentCmd = RegNext(io.cmd.fire && sendToCute, false.B)
-  private val perfBusy = cuteTop.io.perf.backendEvents(0).orR ||
+  private val recentCmd = RegNext(stream.fire, false.B)
+  // CUTETOP maps backend event 0 to ownedWork and memory events 4..7 to active engines.
+  private val ownedWork = cuteTop.io.perf.backendEvents(0).orR
+  private val memoryActive =
     cuteTop.io.perf.memEvents(4).orR || cuteTop.io.perf.memEvents(5).orR ||
     cuteTop.io.perf.memEvents(6).orR || cuteTop.io.perf.memEvents(7).orR
-  io.feedback.memBusy := recentCmd || perfBusy || tlBusy
+  io.link.feedback.backendBusy := recentCmd || ownedWork || memoryActive || tlBusy
 
   // ===========================================================================
   // Difftest Probes: DiffAmuCtrlEvent & DiffMatrixStoreEvent

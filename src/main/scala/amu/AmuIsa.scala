@@ -277,3 +277,35 @@ trait AmuEncodings {
 }
 
 object AmuEncodings extends AmuEncodings
+
+/** Strongly-typed zero-cost view of raw instruction bits inst[31:7] (25 bits, MSB-first) */
+class AmuRawInstFields extends Bundle {
+  val funct7 = UInt(7.W)
+  val ms2    = UInt(5.W)
+  val ms1    = UInt(5.W)
+  val funct3 = UInt(3.W)
+  val md     = UInt(5.W)
+
+  /** 10-bit immediate for msettile{m,n,k}i (inst[24:15]) */
+  def tileImm10: UInt = Cat(ms2, ms1)
+
+  /** 3-bit mcfg index for msetcfg / matrix ops (inst[9:7]) */
+  def mcfgWriteIdx: UInt = md(2, 0)
+
+  /** 3-bit mcfg index for mgetcfg (inst[17:15]) */
+  def mcfgReadIdx: UInt = ms1(2, 0)
+
+  /** 5-bit index into msyncRegs (inst[24:20]) */
+  def syncIdx: UInt = ms2
+}
+
+object AmuElementType {
+  // Indexed by the low four bits of MCFG.
+  val widthBits = Vector(4, 4, 8, 8, 32, 4, 4, 8, 8, 16, 16, 32, 32, 4, 8, 8)
+}
+
+case class AmuMmaType(src1: Int, src2: Int, dest: Int)
+
+case class AmuCapabilities(mmaTypes: Set[AmuMmaType], supportedScaleTypes: Set[Int]) {
+  def enableScalingFactor: Boolean = supportedScaleTypes.nonEmpty
+}

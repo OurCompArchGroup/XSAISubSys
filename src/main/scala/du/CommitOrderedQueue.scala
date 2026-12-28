@@ -19,7 +19,7 @@ package xsai.du
 import chisel3._
 import chisel3.util._
 
-class PreCommitEnqReq[T <: Data](gen: => T, tagBits: Int) extends Bundle {
+class PendingCommand[T <: Data](gen: => T, tagBits: Int) extends Bundle {
   val tag      = UInt(tagBits.W)
   val cmd      = gen
   val setDirty = Bool()
@@ -27,33 +27,34 @@ class PreCommitEnqReq[T <: Data](gen: => T, tagBits: Int) extends Bundle {
 
 /** Generic speculative-to-committed command queue.
   * Reserve one output credit per speculative command so retirement never stalls.
-  * A single-issue core may retire a command on its issue cycle (retireOnIssue).
+  * A single-issue core may retire a command on its issue cycle (allowSameCycleCommit).
   */
-class PreCommitQueue[T <: Data](gen: => T, q: QueueParams) extends Module {
+class CommitOrderedQueue[T <: Data](gen: => T, q: DuProtocolParams, depth: Int) extends Module {
+  require(depth >= q.commitWidth)
   val io = IO(new Bundle {
-    val enq      = Flipped(Decoupled(new PreCommitEnqReq(gen, q.tagBits)))
+    val enq      = Flipped(Decoupled(new PendingCommand(gen, q.tagBits)))
     val retire   = Input(new Retirement(q))
-    val deq      = Decoupled(new PreCommitOut(gen, q.trackPc))
+    val deq      = Decoupled(new CommittedCommand(gen, q.trackPc))
     val setDirty = Output(Bool())
     val empty    = Output(Bool())
   })
 
-  private val n        = if (q.retireOnIssue) 1 else q.depth
+  private val n        = if (q.allowSameCycleCommit) 1 else depth
   private val valid    = RegInit(VecInit(Seq.fill(n)(false.B)))
-  private val slots    = Reg(Vec(n, new PreCommitEnqReq(gen, q.tagBits)))
-  private val out      = Reg(Vec(q.depth, new PreCommitOut(gen, q.trackPc)))
-  private val head     = RegInit(0.U(log2Ceil(q.depth).max(1).W))
-  private val tail     = RegInit(0.U(log2Ceil(q.depth).max(1).W))
-  private val count    = RegInit(0.U(log2Ceil(q.depth + 1).W))
+  private val slots    = Reg(Vec(n, new PendingCommand(gen, q.tagBits)))
+  private val out      = Reg(Vec(depth, new CommittedCommand(gen, q.trackPc)))
+  private val head     = RegInit(0.U(log2Ceil(depth).max(1).W))
+  private val tail     = RegInit(0.U(log2Ceil(depth).max(1).W))
+  private val count    = RegInit(0.U(log2Ceil(depth + 1).W))
   private val occupied = PopCount(valid) +& count
   private val free     = PriorityEncoderOH(~valid.asUInt)
-  io.enq.ready := !valid.asUInt.andR && occupied < q.depth.U
+  io.enq.ready := !valid.asUInt.andR && occupied < depth.U
   io.empty     := occupied === 0.U
   io.deq.valid := count =/= 0.U
   io.deq.bits  := out(head)
 
   private val accepted = io.enq.fire && !io.retire.flushed(io.enq.bits.tag)
-  private val bypass   = q.retireOnIssue.B && accepted && io.retire.matches(io.enq.bits.tag).head
+  private val bypass   = q.allowSameCycleCommit.B && accepted && io.retire.matches(io.enq.bits.tag).head
   private val matches  = slots.map(s => io.retire.matches(s.tag))
   for (i <- 0 until n) {
     when(io.retire.flushed(slots(i).tag) || matches(i).asUInt.orR) {
@@ -69,7 +70,7 @@ class PreCommitQueue[T <: Data](gen: => T, q: QueueParams) extends Module {
   private val push  = Wire(Vec(q.commitWidth, Bool()))
   private val dirty = Wire(Vec(q.commitWidth, Bool()))
   private def advance(ptr: UInt, amount: UInt): UInt =
-    ((ptr +& amount) % q.depth.U)(head.getWidth - 1, 0)
+    ((ptr +& amount) % depth.U)(head.getWidth - 1, 0)
 
   for (lane <- 0 until q.commitWidth) {
     val hits   = VecInit(matches.zip(valid).map { case (m, v) => v && m(lane) })
@@ -88,5 +89,5 @@ class PreCommitQueue[T <: Data](gen: => T, q: QueueParams) extends Module {
   head        := advance(head, io.deq.fire)
   tail        := advance(tail, pushed)
   count       := count + pushed - io.deq.fire
-  assert(occupied <= q.depth.U)
+  assert(occupied <= depth.U)
 }

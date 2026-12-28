@@ -20,44 +20,37 @@ import chisel3._
 import chisel3.util._
 
 /** Backend accelerator completion callback (sync release pulse & busy indicator). */
-class AccelFeedbackIO extends Bundle {
+class BackendFeedbackIO extends Bundle {
   val releaseValid = Output(Bool())
   val releaseIdx   = Output(UInt(5.W))
-  val memBusy      = Output(Bool())
+  val backendBusy  = Output(Bool())
 }
 
-/** Narrow command/feedback link crossing a tile / uncore boundary. */
-class AccelLinkIO[T <: Data](gen: => T) extends Bundle {
-  val cmd      = Decoupled(gen)
-  val feedback = Flipped(new AccelFeedbackIO)
-}
-
-case class QueueParams(
-  depth:         Int,
-  commitWidth:   Int,
-  tagBits:       Int,
-  paBits:        Int,
-  debug:         Boolean,
-  retireOnIssue: Boolean = false,
-  opBits:        Int     = 6,
+case class DuProtocolParams(
+  commitWidth:          Int,
+  tagBits:              Int,
+  paBits:               Int,
+  trackPc:              Boolean,
+  allowSameCycleCommit: Boolean = false,
+  opBits:               Int     = 6,
 ) {
-  require(depth > 0 && commitWidth > 0 && commitWidth <= depth)
-  require(tagBits >= 2 && (!retireOnIssue || commitWidth == 1))
+  require(commitWidth > 0 && paBits > 0)
+  require(tagBits >= 2 && (!allowSameCycleCommit || commitWidth == 1))
   require(opBits > 0)
-
-  def trackPc: Boolean = debug || retireOnIssue
 }
 
 /** Accelerator-agnostic configuration for DecoupledUnit. */
 case class DuParams(
-  queue:       QueueParams,
-  numSyncRegs: Int,
-  bare:        Boolean = false,
+  protocol:     DuProtocolParams,
+  commandDepth: Int,
+  numSyncRegs:  Int,
+  bare:         Boolean = false,
 ) {
+  require(commandDepth >= protocol.commitWidth)
   require(numSyncRegs >= 1 && numSyncRegs <= 32)
 }
 
-class Retirement(q: QueueParams) extends Bundle {
+class Retirement(q: DuProtocolParams) extends Bundle {
   val commit    = Vec(q.commitWidth, Valid(UInt(q.tagBits.W)))
   val pc        = Vec(q.commitWidth, UInt(64.W))
   val redirect  = Valid(UInt(q.tagBits.W))
@@ -75,7 +68,23 @@ class Retirement(q: QueueParams) extends Bundle {
     VecInit(commit.map(c => c.valid && c.bits === tag && !flushed(tag)))
 }
 
-class ExecReq(q: QueueParams) extends Bundle {
+class TranslationIO(paBits: Int) extends Bundle {
+  val req = Valid(new Bundle {
+    val vaddr = UInt(64.W)
+    val store = Bool()
+  })
+  val resp = Input(new Bundle {
+    val hit   = Bool()
+    val paddr = UInt(paBits.W)
+    val fault = new Bundle {
+      val af  = Bool()
+      val pf  = Bool()
+      val gpf = Bool()
+    }
+  })
+}
+
+class ExecReq(q: DuProtocolParams) extends Bundle {
   val fuOpType = UInt(q.opBits.W)
   val rs1Data  = UInt(64.W)
   val rs2Data  = UInt(64.W)
@@ -109,25 +118,25 @@ class ExtCsrIO extends Bundle {
 }
 
 /** Dequeued committed command plus optional commit-time PC metadata. */
-class PreCommitOut[T <: Data](gen: => T, trackPc: Boolean) extends Bundle {
+class CommittedCommand[T <: Data](gen: => T, trackPc: Boolean) extends Bundle {
   val cmd = gen
   val pc  = Option.when(trackPc)(UInt(64.W))
 }
 
-/** Standard decoupled-execution actions requested by an accelerator frontend. */
-object DuActionKind {
+/** Standard decoupled-execution actions requested by an ISA unit. */
+object DuExecAction {
   val width               = 3
   val complete            = 0 // Single-cycle completion (normal or exception)
-  val enqueue             = 1 // Enqueue directly into PreCommitQueue
-  val translateAndEnqueue = 2 // Translate vaddr via SingleAddrUTlb, then enqueue
+  val enqueue             = 1 // Enqueue directly into CommitOrderedQueue
+  val translateAndEnqueue = 2 // Translate vaddr via AddressTranslationController, then enqueue
   val resetSync           = 3 // Clear syncRegs(syncIdx) and complete in 1 cycle
   val acquire             = 4 // Block until syncRegs(syncIdx) >= acquireTarget
-  val fence               = 5 // Wait until storesEmpty && queue.empty && !feedback.memBusy
+  val fence               = 5 // Wait until storesEmpty && queue.empty && !feedback.backendBusy
 }
 
-/** Combinational dispatch descriptor produced by an accelerator frontend for DecoupledUnit. */
-class DuDispatch[T <: Data](gen: => T) extends Bundle {
-  val action        = UInt(DuActionKind.width.W)
+/** Combinational dispatch descriptor produced by an ISA unit for DecoupledUnit. */
+class DuExecPlan[T <: Data](gen: => T) extends Bundle {
+  val action        = UInt(DuExecAction.width.W)
   // Used by `complete`:
   val rdData        = UInt(64.W)
   val illegalInstr  = Bool()
@@ -146,23 +155,29 @@ class DuDispatch[T <: Data](gen: => T) extends Bundle {
   val acquireTarget = UInt(64.W)
 }
 
-/** Standard top-level port exposed by DecoupledUnit to attach any decoupled accelerator subsystem. */
-class DuAccelPortIO[T <: Data](gen: => T, q: QueueParams) extends Bundle {
-  // Frontend ISA dispatch channel
-  val activeReq  = Output(new ExecReq(q))
-  val activeFire = Output(Bool())
-  val resolvedPA = Output(UInt(q.paBits.W))
-  val dispatch   = Input(new DuDispatch(gen))
+/** Request is held across translation or queue stalls. Only issueFire authorizes immediate effects. */
+class DuExecutionIO[T <: Data](gen: => T, p: DuProtocolParams) extends Bundle {
+  val currentReq = Output(new ExecReq(p))
+  val issueFire  = Output(Bool())
+  val resolvedPA = Output(UInt(p.paBits.W))
+  val plan       = Input(new DuExecPlan(gen))
+}
 
-  // External CSR mirroring forwarded from core to accelerator
-  val extCsr     = Flipped(new ExtCsrIO)
+class DuBackendIO[T <: Data](gen: => T, trackPc: Boolean) extends Bundle {
+  val committedCmd = Decoupled(new CommittedCommand(gen, trackPc))
+  val feedback     = Flipped(new BackendFeedbackIO)
+}
 
-  // Committed command stream & backend completion feedback
-  val deq        = Decoupled(new PreCommitOut(gen, q.trackPc))
-  val feedback   = Flipped(new AccelFeedbackIO)
+class DuTraceIO(p: DuProtocolParams) extends Bundle {
+  val resp   = Output(Valid(new ExecResp))
+  val retire = Output(new Retirement(p))
+}
 
-  // Commit/response observation for accelerator-side verification/DiffTest
-  val resp       = Output(Valid(new ExecResp))
-  val retire     = Output(new Retirement(q))
-  val hartId     = Output(UInt(8.W))
+/** Tile-facing interface, directions relative to the DU. */
+class DuExtensionIO[T <: Data](gen: => T, p: DuProtocolParams) extends Bundle {
+  val execution = new DuExecutionIO(gen, p)
+  val csr       = Flipped(new ExtCsrIO)
+  val backend   = new DuBackendIO(gen, p.trackPc)
+  val trace     = new DuTraceIO(p)
+  val hartId    = Output(UInt(8.W))
 }
