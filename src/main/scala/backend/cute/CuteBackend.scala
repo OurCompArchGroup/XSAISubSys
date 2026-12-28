@@ -59,6 +59,7 @@ class CuteBackend(
   val paBits: Int = 48,
   val includePc: Boolean = true,
   val enableDifftest: Boolean = true,
+  val amuCtrlDelay: Int = 1,
 )(implicit p: Parameters)
     extends LazyModule
     with CUTEImplParameters {
@@ -227,7 +228,7 @@ class CuteBackendImp(outer: CuteBackend)
   // Difftest Probes: DiffAmuCtrlEvent & DiffMatrixStoreEvent
   // ===========================================================================
   if (outer.enableDifftest) {
-    val diffAmuCtrl = DifftestModule(new DiffAmuCtrlEvent, delay = 1, dontCare = true)
+    val diffAmuCtrl = DifftestModule(new DiffAmuCtrlEvent, delay = outer.amuCtrlDelay, dontCare = true)
     diffAmuCtrl.valid  := cuteTop.io.ctrl2top.amuCtrl.fire
     diffAmuCtrl.op     := cuteCmdBits.op
     diffAmuCtrl.pc     := debugPc

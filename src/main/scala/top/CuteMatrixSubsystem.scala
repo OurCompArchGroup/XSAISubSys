@@ -71,6 +71,7 @@ class CuteMatrixSubsystem(
   val csrWriteDirty: Boolean = false,
   val mcfgDelay:     Int     = 0,
   val msyncDelay:    Int     = 1,
+  val amuCtrlDelay:  Int     = 1,
 )(implicit p: Parameters)
     extends LazyModule
     with CUTEImplParameters {
@@ -101,6 +102,7 @@ class CuteMatrixSubsystem(
   val backend = LazyModule(new CuteBackend(
     paBits         = duParams.protocol.paBits,
     includePc      = duParams.protocol.trackPc,
+    amuCtrlDelay   = amuCtrlDelay,
     enableDifftest = subSysParams.enableDifftest,
   ))
   val tlNodes: Seq[TLNode] = backend.tlNodes
