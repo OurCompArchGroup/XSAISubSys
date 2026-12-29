@@ -21,7 +21,7 @@ import chisel3.util._
 import cute.{CUTEImplParameters, CuteDebugParams, CuteParams, CuteProfile, MatrixDataIO}
 import freechips.rocketchip.tilelink.TLNode
 import org.chipsalliance.cde.config.Parameters
-import org.chipsalliance.diplomacy.lazymodule._
+import freechips.rocketchip.diplomacy.{LazyModule, LazyModuleImp}
 import xscache.coupledL2.MatrixDataBundle
 import xsai.amu.{AmuIsaUnit, AmuParams, AmuCommand}
 import xsai.backend.cute.{CuteBackend, CuteCapabilityMap}
