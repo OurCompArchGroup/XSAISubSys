@@ -23,7 +23,7 @@ import cute.Bundles.{AmuArithIO, AmuCtrlIO => CuteAmuCtrlIO, AmuLsuIO, AmuMmaIO,
 import difftest.{DiffAmuCtrlEvent, DiffMatrixStoreEvent, DifftestModule}
 import freechips.rocketchip.tilelink.{TLIdentityNode, TLMessages, TLNode, TLWidthWidget}
 import org.chipsalliance.cde.config.Parameters
-import org.chipsalliance.diplomacy.lazymodule._
+import freechips.rocketchip.diplomacy.{LazyModule, LazyModuleImp}
 import xscache.coupledL2.AmeIndexKey
 import xsai.amu.{AmuCapabilities, AmuCommand, AmuElementType, AmuMmaType, AmuOp}
 import xsai.du.DuBackendIO
