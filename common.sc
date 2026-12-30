@@ -10,7 +10,7 @@ trait XsaiDuCoreModule extends SbtModule {
   )
 
   override def sources = T.sources {
-    Seq(PathRef(millSourcePath / "src" / "main" / "scala" / "du"))
+    Seq("du", "mmu").map(dir => PathRef(millSourcePath / "src" / "main" / "scala" / dir))
   }
 }
 

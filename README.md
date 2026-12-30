@@ -37,14 +37,31 @@ backend issue.
 The host must issue immediate state changes non-speculatively and keep relevant
 configuration stable during execution stalls. `allowSameCycleCommit` selects
 the single-issue path with one speculative slot and a same-cycle commit bypass.
-The commit tag must still match. The host MMU owns TLB entries and permissions.
-`AddressTranslationController` retries one request until completion or abort.
+The commit tag must still match. The host MMU owns page walks and permission checks.
+
+## Matrix address translation
+
+The DU translates only the base address. The matrix must be physically
+contiguous with compatible permissions across its footprint.
+
+* `bypassMmu = true` uses the address directly, truncated to PA width.
+* Otherwise, `extTlbEntries = 0` (DU default) delegates every translation to
+  the host. Positive values enable the Extension TLB (ExtTLB, `paBits > 12`).
+
+Return one registered response per accepted request, including cancellations
+(`cancelled`). Only one request can be outstanding. Set `allowExtTlbRefill`
+only for a linear, offset-preserving 4 KiB mapping with uniform permissions
+for the requested access type.
+
+Assert `translation.flush` before context or permission changes affect a hit.
+Flush clears the ExtTLB and retries a live translation. `exec.abort` drops
+the instruction. A command waiting for queue space retains its PA.
 
 ## Build dependencies and source layout
 
 | Mill trait | Scala sources | Responsibilities |
 | --- | --- | --- |
-| `XsaiDuCoreModule` | `du/` | DU protocol, execution, commit ordering and translation control |
+| `XsaiDuCoreModule` | `du/`, `mmu/` | DU protocol, execution, commit ordering and translation control |
 | `XsaiAmuModule` | `amu/` | ISA definitions, command and capability types, `AmuIsaUnit` and DiffTest |
 | `XsaiCuteModule` | `backend/cute/`, `top/`, CUTE | Profile mapping, native encoding, backend, L2 and top-level wiring |
 

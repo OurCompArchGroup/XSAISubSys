@@ -38,13 +38,13 @@ case class CuteMatrixSubsystemParams(
     tagBits: Int,
     paBits: Int = 48,
     allowSameCycleCommit: Boolean = false,
-    bare: Boolean = false,
+    bypassMmu: Boolean = false,
   ): DuParams = DuParams(
     protocol = DuProtocolParams(commitWidth, tagBits, paBits,
       trackPc = enableDifftest || allowSameCycleCommit, allowSameCycleCommit = allowSameCycleCommit),
     commandDepth = commandDepth,
     numSyncRegs = profile.MsyncRegs,
-    bare = bare,
+    bypassMmu = bypassMmu,
   )
 
   def toCuteParams(
