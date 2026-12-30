@@ -18,6 +18,7 @@ package xsai.du
 
 import chisel3._
 import chisel3.util._
+import xsai.mmu._
 
 /**
  * Accelerator- and ISA-agnostic Decoupled Unit (DU).
@@ -46,18 +47,21 @@ class DecoupledUnit[T <: Data](gen: => T, val duParams: DuParams) extends Module
     val retire      = Input(new Retirement(q))
     val storesEmpty = Input(Bool())
     val flushSb     = Output(Bool())
-    val sfence      = Input(Bool())
-    val translation = new TranslationIO(q.paBits)
+    val translation = new MmuIO(q.paBits)
     val hartId      = Input(UInt(8.W))
 
     // Top-level accelerator attachment port
     val accel       = new DuExtensionIO(gen, q)
   })
 
-  private val translation = Module(new AddressTranslationController(q.paBits, duParams.bare))
-  translation.io.mmu    <> io.translation
+  private val translation = Module(new AddressTranslationController(q.paBits, duParams.bypassMmu))
+  private val extTlbEntries = if (duParams.bypassMmu) 0 else duParams.extTlbEntries
+  private val bridge = Module(new MmuUnit(q.paBits, extTlbEntries))
+  bridge.io.port <> translation.io.mmu
+  bridge.io.host <> io.translation
+  bridge.io.abort := io.exec.abort
   translation.io.abort  := io.exec.abort
-  translation.io.sfence := io.sfence
+  translation.io.flush  := io.translation.flush
 
   private val commandQueue = Module(new CommitOrderedQueue(gen, q, duParams.commandDepth))
   commandQueue.io.retire := io.retire
@@ -295,14 +299,14 @@ class DecoupledUnit[T <: Data](gen: => T, val duParams: DuParams) extends Module
   io.accel.hartId       := io.hartId
 }
 
-/** One outstanding base address translation. Native MMU adapters own page entries
-  * and permission checks. Keep retrying a miss until completion or cancellation.
+/** Holds one base address translation request until completion or abort.
+  * Bypasses the MMU when configured for physical addressing.
   */
-class AddressTranslationController(paBits: Int, bare: Boolean) extends Module {
+class AddressTranslationController(paBits: Int, bypassMmu: Boolean) extends Module {
   val io = IO(new Bundle {
     val port   = Flipped(new TranslationIO(paBits))
     val mmu    = new TranslationIO(paBits)
-    val sfence = Input(Bool())
+    val flush  = Input(Bool())
     val abort  = Input(Bool())
   })
 
@@ -310,11 +314,11 @@ class AddressTranslationController(paBits: Int, bare: Boolean) extends Module {
   private val saved   = Reg(chiselTypeOf(io.port.req.bits))
   private val request = Mux(pending, saved, io.port.req.bits)
   private val active  = (pending || io.port.req.valid) && !io.abort
-  io.mmu.req.valid := active && !io.sfence && !bare.B
+  io.mmu.req.valid := active && !io.flush && !bypassMmu.B
   io.mmu.req.bits  := request
   io.port.resp     := io.mmu.resp
   io.port.resp.hit := io.mmu.req.valid && io.mmu.resp.hit
-  if (bare) {
+  if (bypassMmu) {
     io.port.resp.hit   := active
     io.port.resp.paddr := request.vaddr
     io.port.resp.fault := 0.U.asTypeOf(io.port.resp.fault)

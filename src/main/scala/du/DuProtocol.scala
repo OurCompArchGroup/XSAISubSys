@@ -18,6 +18,7 @@ package xsai.du
 
 import chisel3._
 import chisel3.util._
+import xsai.mmu._
 
 /** Backend accelerator completion callback (sync release pulse & busy indicator). */
 class BackendFeedbackIO extends Bundle {
@@ -41,11 +42,13 @@ case class DuProtocolParams(
 
 /** Accelerator-agnostic configuration for DecoupledUnit. */
 case class DuParams(
-  protocol:     DuProtocolParams,
-  commandDepth: Int,
-  numSyncRegs:  Int,
-  bare:         Boolean = false,
+  protocol:        DuProtocolParams,
+  commandDepth:    Int,
+  numSyncRegs:     Int,
+  bypassMmu:       Boolean = false,
+  extTlbEntries:   Int     = 0,
 ) {
+  require(extTlbEntries >= 0)
   require(commandDepth >= protocol.commitWidth)
   require(numSyncRegs >= 1 && numSyncRegs <= 32)
 }
@@ -69,18 +72,11 @@ class Retirement(q: DuProtocolParams) extends Bundle {
 }
 
 class TranslationIO(paBits: Int) extends Bundle {
-  val req = Valid(new Bundle {
-    val vaddr = UInt(64.W)
-    val store = Bool()
-  })
+  val req = Valid(new MmuRequest)
   val resp = Input(new Bundle {
     val hit   = Bool()
     val paddr = UInt(paBits.W)
-    val fault = new Bundle {
-      val af  = Bool()
-      val pf  = Bool()
-      val gpf = Bool()
-    }
+    val fault = new MmuFault
   })
 }
 
